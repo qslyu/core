@@ -1,5 +1,6 @@
 """Test the switchbot lights."""
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, PropertyMock, patch
@@ -877,3 +878,105 @@ async def test_ceiling_light_restore(
         )
         set_color.assert_awaited_once_with(*expected)
         turn_on.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("service", "method", "initial", "requested"),
+    [
+        (SERVICE_TURN_OFF, "turn_off", STATE_ON, STATE_OFF),
+        (SERVICE_TURN_ON, "turn_on", STATE_OFF, STATE_ON),
+    ],
+)
+async def test_ceiling_light_pending_power_error(
+    hass: HomeAssistant,
+    mock_entry_factory: Callable[[str], MockConfigEntry],
+    service: str,
+    method: str,
+    initial: str,
+    requested: str,
+) -> None:
+    """Show the target before BLE responds and revert on failure."""
+    inject_bluetooth_service_info(hass, CEILING_LIGHT_SERVICE_INFO)
+    entry = mock_entry_factory(sensor_type="ceiling_light")
+    entry.add_to_hass(hass)
+    entity_id = "light.test_name"
+
+    async def fail_command() -> None:
+        assert hass.states.get(entity_id).state == requested
+        raise SwitchbotOperationError("BLE failed")
+
+    with patch.multiple(
+        "homeassistant.components.switchbot.light.switchbot.SwitchbotCeilingLight",
+        on=PropertyMock(return_value=initial == STATE_ON),
+        update=AsyncMock(return_value=None),
+        **{method: AsyncMock(side_effect=fail_command)},
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert hass.states.get(entity_id).state == initial
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(
+                LIGHT_DOMAIN, service, {ATTR_ENTITY_ID: entity_id}, blocking=True
+            )
+        assert hass.states.get(entity_id).state == initial
+
+
+async def test_ceiling_light_fast_toggle(
+    hass: HomeAssistant,
+    mock_entry_factory: Callable[[str], MockConfigEntry],
+) -> None:
+    """Keep the latest target visible while earlier commands finish."""
+    inject_bluetooth_service_info(hass, CEILING_LIGHT_SERVICE_INFO)
+    entry = mock_entry_factory(sensor_type="ceiling_light")
+    entry.add_to_hass(hass)
+    entity_id = "light.test_name"
+    target = {ATTR_ENTITY_ID: entity_id}
+    power = PropertyMock(return_value=True)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def turn_off() -> bool:
+        started.set()
+        await finish.wait()
+        power.return_value = False
+        return True
+
+    async def restore(brightness: int, kelvin: int) -> bool:
+        assert hass.states.get(entity_id).state == STATE_ON
+        power.return_value = True
+        return True
+
+    set_color = AsyncMock(side_effect=restore)
+    with patch.multiple(
+        "homeassistant.components.switchbot.light.switchbot.SwitchbotCeilingLight",
+        on=power,
+        brightness=PropertyMock(return_value=37),
+        parsed_data=PropertyMock(return_value={"cw": 3600}),
+        update=AsyncMock(return_value=None),
+        turn_off=AsyncMock(side_effect=turn_off),
+        set_color_temp=set_color,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        off = hass.async_create_task(
+            hass.services.async_call(
+                LIGHT_DOMAIN, SERVICE_TURN_OFF, target, blocking=True
+            )
+        )
+        async with asyncio.timeout(5):
+            await started.wait()
+            assert hass.states.get(entity_id).state == STATE_OFF
+            on = hass.async_create_task(
+                hass.services.async_call(
+                    LIGHT_DOMAIN, SERVICE_TURN_ON, target, blocking=True
+                )
+            )
+            try:
+                while hass.states.get(entity_id).state != STATE_ON:
+                    await asyncio.sleep(0)
+                set_color.assert_not_awaited()
+            finally:
+                finish.set()
+            await asyncio.gather(off, on)
+        set_color.assert_awaited_once_with(37, 3600)
+        assert hass.states.get(entity_id).state == STATE_ON

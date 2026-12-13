@@ -13,3 +13,8 @@ Home Assistant Core 2026.12.2 用（PySwitchbot 3.8.4）
 Core 更新時には互換性をご確認ください。標準版に戻すには、追加した switchbot フォルダを
 custom_components 外に移動し、Home Assistant を再起動してください。
 
+### 2026.12.2.2
+
+シーリングライトのオン・オフは Bluetooth の応答を待たずに Home Assistant の状態に反映します。
+通信中は最新の操作を表示し、処理終了時には機器から取得した状態に合わせます。
+状態変化を条件にした自動化も実機の動作より先に開始することがあります。

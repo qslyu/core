@@ -1,5 +1,6 @@
 """Switchbot integration light platform."""
 
+import asyncio
 import logging
 from typing import Any, cast, override
 
@@ -243,6 +244,20 @@ class SwitchbotCeilingLightEntity(SwitchbotLightEntity, RestoreEntity):
     _device: switchbot.SwitchbotCeilingLight
     _last_settings: dict[str, int] | None = None
 
+    def __init__(self, coordinator: SwitchbotDataUpdateCoordinator) -> None:
+        """Serialize BLE commands while showing the latest requested power state."""
+        super().__init__(coordinator)
+        self._command_lock = asyncio.Lock()
+        self._pending_power: dict[object, bool] = {}
+
+    @property
+    @override
+    def is_on(self) -> bool:
+        """Keep stale BLE callbacks from undoing an in-flight UI change."""
+        if self._pending_power:
+            return next(reversed(self._pending_power.values()))
+        return super().is_on
+
     @property
     @override
     def extra_restore_state_data(self) -> ExtraStoredData | None:
@@ -272,23 +287,38 @@ class SwitchbotCeilingLightEntity(SwitchbotLightEntity, RestoreEntity):
                 ATTR_COLOR_TEMP_KELVIN: kelvin,
             }
 
+    async def _async_set_power(self, turn_on: bool, kwargs: dict[str, Any]) -> None:
+        """Publish the request immediately and reconcile after the device update."""
+        request = object()
+        self._pending_power[request] = turn_on
+        try:
+            self.async_write_ha_state()
+            async with self._command_lock:
+                # Use device readings here, since is_on shows the newest request.
+                if turn_on:
+                    if not self._device.on and self._last_settings:
+                        kwargs = self._last_settings | kwargs
+                    await super().async_turn_on(**kwargs)
+                else:
+                    if self._device.on and not self._device.is_night_light_on():
+                        self._remember(
+                            self.brightness,
+                            self.parsed_data.get("cw") or self.color_temp_kelvin,
+                        )
+                    await super().async_turn_off(**kwargs)
+        finally:
+            del self._pending_power[request]
+            self.async_write_ha_state()
+
     @override
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Capture the settings before the off command updates the device."""
-        if self.is_on and not self._device.is_night_light_on():
-            # The BLE advertisement can contain the temperature before the
-            # library has populated its separate color temperature cache.
-            self._remember(
-                self.brightness, self.parsed_data.get("cw") or self.color_temp_kelvin
-            )
-        await super().async_turn_off(**kwargs)
+        """Show off immediately while preserving the current settings."""
+        await self._async_set_power(False, kwargs)
 
     @override
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Send brightness and temperature together, honoring explicit values."""
-        if not self.is_on and self._last_settings:
-            kwargs = self._last_settings | kwargs
-        await super().async_turn_on(**kwargs)
+        """Show on immediately and honor explicitly requested settings."""
+        await self._async_set_power(True, kwargs)
 
 
 class SwitchbotCirculatorFanProLightEntity(SwitchbotEntity, LightEntity):
