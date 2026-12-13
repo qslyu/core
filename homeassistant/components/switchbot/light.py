@@ -18,7 +18,11 @@ from homeassistant.components.light import (
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import (
+    ExtraStoredData,
+    RestoredExtraData,
+    RestoreEntity,
+)
 
 from .coordinator import SwitchbotConfigEntry, SwitchbotDataUpdateCoordinator
 from .entity import SwitchbotEntity, exception_handler
@@ -42,6 +46,8 @@ async def async_setup_entry(
     coordinator = entry.runtime_data
     if isinstance(coordinator.device, switchbot.SwitchbotAirPurifier):
         async_add_entities([SwitchbotAirPurifierLightEntity(coordinator)])
+    elif isinstance(coordinator.device, switchbot.SwitchbotCeilingLight):
+        async_add_entities([SwitchbotCeilingLightEntity(coordinator)])
     elif isinstance(coordinator.device, switchbot.SwitchbotCirculatorFanPro):
         async_add_entities([SwitchbotCirculatorFanProLightEntity(coordinator)])
     else:
@@ -229,6 +235,60 @@ class SwitchbotLightEntity(SwitchbotEntity, LightEntity):
         """Instruct the light to turn off."""
         _LOGGER.debug("Turning off light %s, address %s", kwargs, self._address)
         await self._device.turn_off()
+
+
+class SwitchbotCeilingLightEntity(SwitchbotLightEntity, RestoreEntity):
+    """Remember the settings before a ceiling light is switched off."""
+
+    _device: switchbot.SwitchbotCeilingLight
+    _last_settings: dict[str, int] | None = None
+
+    @property
+    @override
+    def extra_restore_state_data(self) -> ExtraStoredData | None:
+        """Keep the settings across restarts while the light is off."""
+        if self._last_settings is None:
+            return None
+        return RestoredExtraData(self._last_settings)
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Load the last valid settings for this light."""
+        await super().async_added_to_hass()
+        if (stored := await self.async_get_last_extra_data()) is not None:
+            data = stored.as_dict()
+            self._remember(data.get(ATTR_BRIGHTNESS), data.get(ATTR_COLOR_TEMP_KELVIN))
+
+    def _remember(self, brightness: int | None, kelvin: int | None) -> None:
+        """Ignore invalid or incomplete readings."""
+        if (
+            isinstance(brightness, int)
+            and 1 <= brightness <= 255
+            and isinstance(kelvin, int)
+            and self.min_color_temp_kelvin <= kelvin <= self.max_color_temp_kelvin
+        ):
+            self._last_settings = {
+                ATTR_BRIGHTNESS: brightness,
+                ATTR_COLOR_TEMP_KELVIN: kelvin,
+            }
+
+    @override
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Capture the settings before the off command updates the device."""
+        if self.is_on and not self._device.is_night_light_on():
+            # The BLE advertisement can contain the temperature before the
+            # library has populated its separate color temperature cache.
+            self._remember(
+                self.brightness, self.parsed_data.get("cw") or self.color_temp_kelvin
+            )
+        await super().async_turn_off(**kwargs)
+
+    @override
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Send brightness and temperature together, honoring explicit values."""
+        if not self.is_on and self._last_settings:
+            kwargs = self._last_settings | kwargs
+        await super().async_turn_on(**kwargs)
 
 
 class SwitchbotCirculatorFanProLightEntity(SwitchbotEntity, LightEntity):

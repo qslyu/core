@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 from pytest_homeassistant.common import MockConfigEntry, mock_restore_cache
@@ -818,3 +818,62 @@ async def test_circulator_fan_pro_light_state(
         assert (
             entity_registry.async_get("sensor.test_name_bluetooth_signal") is not None
         )
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        pytest.param({}, (37, 3600), id="restore-both"),
+        pytest.param({ATTR_BRIGHTNESS: 128}, (50, 3600), id="brightness"),
+        pytest.param({ATTR_COLOR_TEMP_KELVIN: 5000}, (37, 5000), id="temperature"),
+        pytest.param(
+            {ATTR_BRIGHTNESS: 255, ATTR_COLOR_TEMP_KELVIN: 4200},
+            (100, 4200),
+            id="both-explicit",
+        ),
+    ],
+)
+async def test_ceiling_light_restore(
+    hass: HomeAssistant,
+    mock_entry_factory: Callable[[str], MockConfigEntry],
+    settings: dict[str, int],
+    expected: tuple[int, int],
+) -> None:
+    """Restore settings after a power cycle even if off resets device data."""
+    inject_bluetooth_service_info(hass, CEILING_LIGHT_SERVICE_INFO)
+    entry = mock_entry_factory(sensor_type="ceiling_light")
+    entry.add_to_hass(hass)
+    target = {ATTR_ENTITY_ID: "light.test_name"}
+    power = PropertyMock(return_value=True)
+    brightness = PropertyMock(return_value=37)
+    temperature = PropertyMock(return_value={"cw": 3600})
+    set_color = AsyncMock(return_value=True)
+    turn_on = AsyncMock(return_value=True)
+    with patch.multiple(
+        "homeassistant.components.switchbot.light.switchbot.SwitchbotCeilingLight",
+        on=power,
+        brightness=brightness,
+        parsed_data=temperature,
+        turn_off=AsyncMock(return_value=True),
+        turn_on=turn_on,
+        set_color_temp=set_color,
+        update=AsyncMock(return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        await hass.services.async_call(
+            LIGHT_DOMAIN, SERVICE_TURN_OFF, target, blocking=True
+        )
+        power.return_value = False
+        brightness.return_value = 100
+        temperature.return_value = {"cw": 6500}
+        await hass.services.async_call(
+            LIGHT_DOMAIN, SERVICE_TURN_OFF, target, blocking=True
+        )
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        await hass.services.async_call(
+            LIGHT_DOMAIN, SERVICE_TURN_ON, target | settings, blocking=True
+        )
+        set_color.assert_awaited_once_with(*expected)
+        turn_on.assert_not_awaited()
